@@ -254,6 +254,7 @@ class BackfillTest(unittest.TestCase):
         text = "\n".join(logs.output)
         self.assertNotIn(OWN_TAB, text)
         self.assertIn("ws://127.0.0.1:45678/devtools/page/<hidden>", text)
+        self.assertNotRegex(text, r"<hidden>[A-Za-z0-9-]")
 
 
 if __name__ == "__main__":

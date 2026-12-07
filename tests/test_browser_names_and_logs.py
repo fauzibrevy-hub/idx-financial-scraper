@@ -92,8 +92,8 @@ class DevtoolsUrlInLogsTest(TempDirTest):
                 text = "\n".join(logs.output)
                 self.assertNotIn(BROWSER_ID, text)
                 self.assertNotIn(BROWSER_ID.replace("-", "").upper(), text)
-                self.assertIn("/devtools/", text)
-                self.assertIn("<hidden>", text)
+                self.assertRegex(text, r"/devtools/(browser|page)/<hidden>")
+                self.assertNotRegex(text, r"<hidden>[A-Za-z0-9-]")  # the whole id, not a part
 
     def test_other_messages_are_left_as_they_are(self):
         with self.assertLogs(fetch_idx.logger, logging.INFO) as logs:

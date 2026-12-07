@@ -305,14 +305,15 @@ class ChromeStartTest(unittest.TestCase):
             with self.subTest(comm=comm):
                 self.assertEqual(fetch_idx._program_name(comm, args), want)
 
-    def test_only_chrome_chromium_or_the_configured_browser_count(self):
+    def test_only_chrome_chromium_brave_edge_or_the_configured_browser_count(self):
         is_chrome = fetch_idx._is_chrome_program
         for name in ("Google Chrome", "Google Chrome Canary", "Google Chrome for Testing", "Chromium",
-                     "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome.exe"):
+                     "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome.exe",
+                     "Brave Browser", "Microsoft Edge"):  # more in test_browser_names_and_logs.py
             with self.subTest(name=name):
                 self.assertTrue(is_chrome(name))
         for name in ("Google Chrome Helper", "Google Chrome Helper (Renderer)", "Chromium Helper (GPU)",
-                     "Python", "sleep", "Brave Browser", "chrome-headless-shell", ""):
+                     "Python", "sleep", "Brave Browser Helper", "chrome-headless-shell", ""):
             with self.subTest(name=name):
                 self.assertFalse(is_chrome(name))
         brave = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"

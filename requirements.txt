@@ -3,5 +3,7 @@ requests
 beautifulsoup4
 lxml
 yfinance
-playwright
+# Below 1.65: 1.65 renamed the private task marker fetch_idx._cancel_playwright_calls() looks for,
+# so a TERM during a browser call no longer ends the run (tests/test_dependencies.py).
+playwright>=1.63,<1.65
 chromium

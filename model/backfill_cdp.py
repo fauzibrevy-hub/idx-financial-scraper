@@ -8,17 +8,28 @@ websocket directly and runs `fetch(..., {credentials:'include'})` inside the pag
 
 It only downloads — parsing is still `model/arelle_loader.py`.
 
+It drives the browser on the debug port you name with --port; there is no default, because a
+port like 9222 is often another program's browser. It opens a tab of its own, never one already
+open, and closes it at the end. Start a browser for it with its own profile, for example:
+
+    "<Chrome binary>" --remote-debugging-port=9333 --user-data-dir=/tmp/idx-backfill-profile
+
 Usage:
-    python3 model/backfill_cdp.py --start-year 2020 --end-year 2022
-    python3 model/backfill_cdp.py --start-year 2020 --end-year 2022 --tickers UNTR MSTI
+    python3 model/backfill_cdp.py --port 9333 --start-year 2020 --end-year 2022
+    python3 model/backfill_cdp.py --port 9333 --start-year 2020 --end-year 2022 --tickers UNTR MSTI
 """
 import argparse
 import base64
+import contextlib
+import csv
 import json
 import logging
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from log_safety import MaskDevtoolsUrls
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +37,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+logger.addFilter(MaskDevtoolsUrls())  # a DevTools websocket URL lets anyone drive the browser
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 SCHEMA_VERSION_URL = Path(__file__).resolve().parents[1] / "Taxonomy.xsd"
@@ -38,7 +50,6 @@ IDX_URL_TEMPLATE = (
     "/Laporan%20Keuangan%20Tahun%20{year}/{period_folder}/{ticker}/instance.zip"
 )
 
-DEFAULT_DEBUG_PORT = 9222
 REQUEST_DELAY_SECONDS = 1.5
 PROGRESS_EVERY = 25
 
@@ -48,16 +59,24 @@ def cdp_endpoint(port: int) -> str:
         return json.load(r)["webSocketDebuggerUrl"]
 
 
-def cdp_page(port: int) -> str:
-    """Reuse an existing page target, or open a blank one."""
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as r:
-        targets = json.load(r)
-    for t in targets:
-        if t.get("type") == "page":
-            return t["webSocketDebuggerUrl"]
+@contextlib.asynccontextmanager
+async def own_tab(port: int):
+    """Open a blank tab of our own and yield its websocket URL; close the tab afterwards.
+
+    Never a tab that is already open: that one is someone's page, with its own state.
+    """
     req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
     with urllib.request.urlopen(req, timeout=3) as r:
-        return json.load(r)["webSocketDebuggerUrl"]
+        target = json.load(r)
+    try:
+        yield target["webSocketDebuggerUrl"]
+    finally:
+        target_id = urllib.parse.quote(str(target.get("id", "")), safe="")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/close/{target_id}", timeout=3):
+                pass
+        except OSError as e:
+            logger.warning("Could not close the tab this run opened: %s", e)
 
 def _extract_instance(blob: bytes) -> bytes | None:
     """Return the XBRL XML from an IDX `instance.zip` payload.
@@ -183,10 +202,9 @@ async def run(args):
     # appending the same absent filing (e.g. MSTI before its IPO).
     failed_rows: list = []
 
-    ws_url = cdp_page(args.port)
     downloaded = skipped = missing = 0
 
-    async with CDP(ws_url) as cdp:
+    async with own_tab(args.port) as ws_url, CDP(ws_url) as cdp:
         # Establish the IDX session in this tab (cookies) before fetching files.
         await cdp.call("Page.navigate", {"url": "https://www.idx.co.id/id"})
         import asyncio as _asyncio
@@ -232,7 +250,7 @@ async def run(args):
     if failed_rows:
         unique = sorted({tuple(r) for r in failed_rows}, key=lambda r: (r[0], r[1], r[2]))
         with open(failed_path, "w", newline="", encoding="utf-8") as f:
-            w = _csv.writer(f)
+            w = csv.writer(f)
             w.writerows(unique)
     logger.info(
         "Backfill done: %d downloaded, %d already present, %d missing/blocked",
@@ -242,6 +260,16 @@ async def run(args):
         logger.info("Missing entries logged to %s", failed_path)
 
 
+def tcp_port(text: str) -> int:
+    try:
+        port = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a port number: {text!r}") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"{port} is not a TCP port (1-65535)")
+    return port
+
+
 def main():
     parser = argparse.ArgumentParser(description="Backfill IDX XBRL via Chrome CDP")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
@@ -249,7 +277,9 @@ def main():
     parser.add_argument("--start-year", type=int, required=True)
     parser.add_argument("--end-year", type=int, required=True)
     parser.add_argument("--tickers", nargs="+", default=None)
-    parser.add_argument("--port", type=int, default=DEFAULT_DEBUG_PORT)
+    parser.add_argument("--port", type=tcp_port, required=True,
+                        help="Debug port of a browser you started for this run (--remote-debugging-port, "
+                             "with its own --user-data-dir). No default: 9222 is often another program's browser.")
     parser.add_argument("--force", action="store_true", help="Re-download existing files")
     args = parser.parse_args()
 

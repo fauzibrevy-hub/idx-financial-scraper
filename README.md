@@ -21,7 +21,9 @@ conten/
 ├── model/
 │   ├── master-data.py
 │   ├── fetch_idx.py
-│   └── arelle_loader.py
+│   ├── arelle_loader.py
+│   ├── backfill_cdp.py        # manual backfill through a browser you start (see below)
+│   └── log_safety.py          # keeps DevTools websocket URLs out of the log
 ├── requirements.txt
 └── run.py
 ```
@@ -40,9 +42,13 @@ requests
 beautifulsoup4
 lxml
 yfinance
-playwright
+playwright>=1.63,<1.65
 chromium
 ```
+
+Playwright stays below 1.65 for now: 1.65 renamed a private marker that the TERM handling in
+`fetch_idx.py` relies on, so a TERM during a browser call would no longer end the run.
+`tests/test_dependencies.py` checks the pin and the installed version.
 
 ## Usage
 
@@ -136,6 +142,21 @@ python run.py --skip-master --start-year 2024 --end-year 2026 --data-dir "D:\idx
 - **`data/XBRL/...`** — raw downloaded reports per ticker/year/quarter
 - **`data/financial_reports.csv`** — final output: financial metrics per ticker, year, and period
 - **`data/failed_downloads.csv`** — log of tickers that failed to download after retries (if any)
+
+## Manual backfill (`model/backfill_cdp.py`)
+
+Not part of `run.py`. It downloads filings through a browser you start yourself, over its debug port, and
+needs the `websockets` package. `--port` is required: there is no default, because a port such as 9222 is
+often another program's browser. Start a browser with its own profile for it:
+
+```bash
+"<Chrome binary>" --remote-debugging-port=9333 --user-data-dir=/tmp/idx-backfill-profile
+python3 model/backfill_cdp.py --port 9333 --start-year 2020 --end-year 2022
+```
+
+It opens a blank tab of its own, never one that is already open, and closes it at the end. Neither this
+script nor `fetch_idx.py` writes a DevTools websocket URL (`ws://…/devtools/browser/<id>`) to the log: the id
+is shown as `<hidden>`, because that URL lets any process on the machine drive the browser.
 
 ## Known limitations
 

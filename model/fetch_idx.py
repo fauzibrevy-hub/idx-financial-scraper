@@ -19,12 +19,15 @@ from pathlib import Path
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
+from log_safety import MaskDevtoolsUrls
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+logger.addFilter(MaskDevtoolsUrls())  # Playwright's errors can carry the browser's websocket URL
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
@@ -138,12 +141,18 @@ def _pid_alive(pid: int) -> bool:
 
 
 # Browser programs whose lock is never taken over while they run (compared case-insensitively).
-# The browser given with --chrome-path counts too (Edge, Brave, a renamed build). Helper processes
-# ("Google Chrome Helper (Renderer)") do not: a lock pid reused by a helper is stale.
+# Brave and Edge are listed, so a live one keeps its lock whatever --chrome-path names; the browser
+# given with --chrome-path counts too (a renamed build). Helper processes ("Google Chrome Helper
+# (Renderer)", "Brave Browser Helper") do not: a lock pid reused by a helper is stale.
 CHROME_PROGRAM_NAMES = {
     "google chrome", "google chrome beta", "google chrome dev", "google chrome canary",
     "google chrome for testing", "chromium", "chromium-browser", "chrome", "google-chrome",
     "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable", "chrome.exe", "chromium.exe",
+    "brave browser", "brave browser beta", "brave browser nightly", "brave", "brave-browser",
+    "brave-browser-stable", "brave-browser-beta", "brave-browser-nightly", "brave.exe",
+    "microsoft edge", "microsoft edge beta", "microsoft edge dev", "microsoft edge canary",
+    "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev", "msedge",
+    "msedge.exe",
 }
 _INTERPRETERS = {"env", "sh", "bash", "zsh", "dash", "node", "perl", "ruby"}
 

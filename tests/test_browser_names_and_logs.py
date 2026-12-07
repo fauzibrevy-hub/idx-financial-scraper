@@ -126,11 +126,19 @@ class DevtoolsUrlInLogsTest(TempDirTest):
                 def __exit__(self, *a):
                     return False
 
+            class Started:  # what the browser start returns, without a browser
+                port = 45679
+                proc = None
+
             def no_browser_start(*a, **k):
-                return None  # as if a browser were already there: nothing started, nothing to stop
+                return Started()
+
+            def nothing_to_stop(*a, **k):
+                return None
 
             fetch_idx.sync_playwright = Playwright
             fetch_idx.ensure_chrome_running = no_browser_start
+            fetch_idx.stop_chrome = nothing_to_stop
             sys.argv = ["fetch_idx.py"] + %r
             fetch_idx.main()
             """) % (str(REPO / "model"), BROWSER_ID, BROWSER_ID, args)

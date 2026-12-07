@@ -30,21 +30,26 @@ sys.path.insert(1, str(REPO))  # run.py
 
 import fetch_idx  # noqa: E402
 
-FAKE_CHROME = textwrap.dedent(
+# The interpreter running the tests, not `env python3`, which can be an old /usr/bin/python3.
+FAKE_CHROME = "#!%s\n" % sys.executable + textwrap.dedent(
     """\
-    #!/usr/bin/env python3
     import http.server, os, signal, socket, sys, time
     args = dict(a.split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
     port = int(args["--remote-debugging-port"])
     profile = args["--user-data-dir"]
     mode = os.environ.get("FAKE_CHROME_MODE", "ok")
+    if port == 9222:
+        sys.exit(97)  # never bind the usual default port: a person's own browser may listen there
     if mode == "exit3":
         sys.exit(3)
     os.makedirs(profile, exist_ok=True)
     lock = os.path.join(profile, "SingletonLock")
     if os.path.lexists(lock):
         os.unlink(lock)
-    os.symlink("%s-%d" % (socket.gethostname(), os.getpid()), lock)
+    # foreign_lock: the profile's lock names another live process, as when the program handed the
+    # start over to a browser that was already running
+    owner = os.getppid() if mode == "foreign_lock" else os.getpid()
+    os.symlink("%s-%d" % (socket.gethostname(), owner), lock)
     if mode == "ignore_term":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(float(os.environ.get("FAKE_CHROME_DELAY", "0")))
@@ -70,24 +75,116 @@ FAKE_CHROME = textwrap.dedent(
         def log_message(self, *a):
             pass
 
-    class Server(http.server.HTTPServer):
-        allow_reuse_port = True  # the test keeps the port reserved with SO_REUSEPORT
+    server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+    requested, port = port, server.server_address[1]  # the real one when started with port 0
+    if os.environ.get("FAKE_CHROME_PORTS"):
+        with open(os.environ["FAKE_CHROME_PORTS"], "a") as f:
+            f.write("%d\\n" % port)
+    if mode != "no_port_file" and requested == 0:
+        # Like Chrome, which writes it only when it picked the port itself: the port and the
+        # browser's websocket path, in the profile folder.
+        tmp = os.path.join(profile, "DevToolsActivePort.tmp")
+        with open(tmp, "w") as f:
+            f.write("%d\\n/devtools/browser/fake-%d" % (port, os.getpid()))
+        os.rename(tmp, os.path.join(profile, "DevToolsActivePort"))
+    server.serve_forever()
+    """
+)
 
-    Server(("127.0.0.1", port), Handler).serve_forever()
+# Prepended to code run with `python -c`: any connection to port 9222, where a person's own browser
+# may listen, is refused before it leaves the process and written to GUARD_LOG.
+GUARD_9222 = textwrap.dedent(
+    """\
+    import socket as _socket
+    _real_connect = _socket.socket.connect
+    def _guarded_connect(self, address):
+        if isinstance(address, tuple) and len(address) >= 2 and address[1] == 9222:
+            with open(GUARD_LOG, "a") as _f:
+                _f.write("%s:%d\\n" % tuple(address[:2]))
+            raise ConnectionRefusedError("test guard: port 9222 is never contacted")
+        return _real_connect(self, address)
+    _socket.socket.connect = _guarded_connect
+    """
+)
+
+# A Playwright stand-in that writes every connect_over_cdp URL to CONNECT_LOG, then fails the
+# connect, so main() stops right after choosing the browser it attaches to.
+RECORDING_PLAYWRIGHT = textwrap.dedent(
+    """\
+    class _RecordingChromium:
+        def connect_over_cdp(self, url):
+            with open(CONNECT_LOG, "a") as f:
+                f.write(url + "\\n")
+            raise fetch_idx.PlaywrightError("stub connect failure")
+
+    class _RecordingPW:
+        chromium = _RecordingChromium()
+
+    class _RecordingSyncPlaywright:
+        def __enter__(self):
+            return _RecordingPW()
+
+        def __exit__(self, *a):
+            return False
+
+    fetch_idx.sync_playwright = _RecordingSyncPlaywright
     """
 )
 
 
-def reserve_port():
-    """(socket, port): a port bound with SO_REUSEPORT and held, not listening, for the whole test.
+class OtherListener:
+    """Another program holding a port, as a person's own browser holds 9222.
 
-    No other process can take it in between (unlike bind, read the number, close); the fake
-    Chrome binds the same port with SO_REUSEPORT and listens on it.
+    "http404" answers like Chrome's in-browser remote debugging (404 on /json/version), "http200"
+    like a browser started with --remote-debugging-port, "tcp" accepts and says nothing. Every
+    connection it gets is counted.
     """
-    s = socket.socket()
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    s.bind(("127.0.0.1", 0))
-    return s, s.getsockname()[1]
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.connections = 0
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.closed = threading.Event()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while not self.closed.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except (socket.timeout, OSError):
+                continue
+            self.connections += 1
+            threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
+
+    def _answer(self, conn):
+        with conn:
+            conn.settimeout(5)
+            try:
+                conn.recv(4096)
+            except OSError:
+                return
+            if self.mode == "tcp":
+                return
+            if self.mode == "http404":
+                status, body = "404 Not Found", b""
+            else:
+                status = "200 OK"
+                body = ('{"Browser": "Other/1.0", "webSocketDebuggerUrl": '
+                        '"ws://127.0.0.1:%d/devtools/browser/other"}' % self.port).encode()
+            head = ("HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                    "Connection: close\r\n\r\n" % (status, len(body)))
+            try:
+                conn.sendall(head.encode() + body)
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed.set()
+        self.sock.close()
 
 
 def pid_alive(pid: int) -> bool:
@@ -105,11 +202,14 @@ def dead_pid() -> int:
     return p.pid
 
 
-REAL_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# IDX_TEST_CHROME names another Chrome-family executable for the real-browser tests, e.g. the
+# "Google Chrome for Testing" that Playwright downloads, when Google Chrome is not installed.
+GOOGLE_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+REAL_CHROME = os.environ.get("IDX_TEST_CHROME") or GOOGLE_CHROME
 
 
 def free_port_for_real_chrome() -> int:
-    """Real Chrome binds without SO_REUSEPORT, so its port cannot stay reserved: bind, read, close."""
+    """A port free right now (bind, read, close); nothing keeps it reserved for the browser."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -180,7 +280,6 @@ class ChromeStartTest(unittest.TestCase):
         self.chrome = self.tmp / "fake-chrome"
         self.chrome.write_text(FAKE_CHROME)
         self.chrome.chmod(0o755)
-        self.reserved, self.port = reserve_port()
         self.procs = []
         self.extra_dirs = []
         self.env = mock.patch.dict(os.environ, {"FAKE_CHROME_MODE": "ok", "FAKE_CHROME_DELAY": "0",
@@ -193,7 +292,6 @@ class ChromeStartTest(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 p.wait()
-        self.reserved.close()
         for d in [self.tmp, *self.extra_dirs]:
             subprocess.run(["rm", "-rf", str(d)], check=False)
 
@@ -208,11 +306,10 @@ class ChromeStartTest(unittest.TestCase):
         profile = profile or self.profile
         return sorted(n for n in fetch_idx.SINGLETON_FILES if os.path.lexists(profile / n))
 
-    def start(self, timeout=10):
-        proc = fetch_idx.ensure_chrome_running(self.port, self.profile, str(self.chrome), timeout=timeout)
-        if proc is not None:
-            self.procs.append(proc)
-        return proc
+    def start(self, timeout=10, port=None):
+        chrome = fetch_idx.ensure_chrome_running(self.profile, str(self.chrome), timeout=timeout, port=port)
+        self.procs.append(chrome.proc)
+        return chrome
 
     def holder(self, user_data_dir_arg: str, cwd=None) -> subprocess.Popen:
         """A live fake Chrome holding a profile (its own lock), debug port never opened."""
@@ -293,7 +390,7 @@ class ChromeStartTest(unittest.TestCase):
     def test_program_name_is_the_executable_or_the_interpreted_script(self):
         py = "/opt/py/Python.app/Contents/MacOS/Python"
         cases = [
-            (REAL_CHROME, REAL_CHROME + " --remote-debugging-port=9222", "Google Chrome"),
+            (GOOGLE_CHROME, GOOGLE_CHROME + " --remote-debugging-port=9222", "Google Chrome"),
             ("/Applications/My -Apps/Chromium.app/Contents/MacOS/Chromium",
              "/Applications/My -Apps/Chromium.app/Contents/MacOS/Chromium --user-data-dir=/p", "Chromium"),
             (py, py + " /tmp/x/fake-chrome --remote-debugging-port=1", "fake-chrome"),
@@ -375,12 +472,14 @@ class ChromeStartTest(unittest.TestCase):
     def test_no_lock_nothing_to_do(self):
         self.assertFalse(fetch_idx.remove_stale_singleton(self.profile))
 
-    # --- start, attach, stop ---------------------------------------------------------------------
+    # --- start, stop ---------------------------------------------------------------------------------
 
     def test_start_and_stop_leave_no_process_and_no_lock(self):
-        proc = self.start()
-        self.assertIsNotNone(proc)
-        self.assertTrue(fetch_idx.debug_port_is_open(self.port))
+        chrome = self.start()
+        proc = chrome.proc
+        self.assertNotEqual(chrome.port, 9222)
+        self.assertEqual(fetch_idx.read_devtools_port(self.profile), chrome.port)
+        self.assertTrue(fetch_idx.debug_port_is_open(chrome.port))
         self.assertEqual(self.singleton_files(), ["SingletonLock"])
         fetch_idx.stop_chrome(proc, self.profile)
         self.assertIsNotNone(proc.poll())
@@ -389,16 +488,14 @@ class ChromeStartTest(unittest.TestCase):
 
     def test_planted_stale_lock_does_not_block_the_start(self):
         self.plant_lock("%s-%d" % (socket.gethostname(), dead_pid()))
-        proc = self.start()
-        self.assertIsNotNone(proc)
+        proc = self.start().proc
         self.assertEqual(os.readlink(self.profile / "SingletonLock"),
                          "%s-%d" % (socket.gethostname(), proc.pid))
         fetch_idx.stop_chrome(proc, self.profile)
 
     def test_slow_start_within_the_timeout_succeeds(self):
         os.environ["FAKE_CHROME_DELAY"] = "2.5"
-        proc = self.start(timeout=8)
-        self.assertIsNotNone(proc)
+        proc = self.start(timeout=8).proc
         fetch_idx.stop_chrome(proc, self.profile)
 
     def test_timeout_stops_the_chrome_it_started_and_says_why(self):
@@ -408,7 +505,7 @@ class ChromeStartTest(unittest.TestCase):
             self.start(timeout=2)
         self.assertLess(time.time() - started, 20)
         msg = str(ctx.exception)
-        self.assertIn("did not open debug port %d within 2s" % self.port, msg)
+        self.assertIn("did not open a debug port within 2s", msg)
         self.assertIn("stopped it", msg)
         pid = int(msg.split("pid ")[1].split(")")[0])
         self.assertFalse(pid_alive(pid))
@@ -423,27 +520,43 @@ class ChromeStartTest(unittest.TestCase):
 
     def test_missing_chrome_is_a_chrome_start_error(self):
         with self.assertRaisesRegex(fetch_idx.ChromeStartError, "not found"):
-            fetch_idx.ensure_chrome_running(self.port, self.profile, str(self.tmp / "no-such-chrome"))
+            fetch_idx.ensure_chrome_running(self.profile, str(self.tmp / "no-such-chrome"))
 
-    def test_attaches_to_a_chrome_already_on_the_port_and_never_stops_it(self):
-        other = subprocess.Popen([str(self.chrome), "--remote-debugging-port=%d" % self.port,
-                                  "--user-data-dir=%s" % (self.tmp / "other")])
+    def test_a_chrome_already_listening_is_neither_attached_to_nor_stopped(self):
+        other_profile = self.tmp / "other"
+        other = subprocess.Popen([str(self.chrome), "--remote-debugging-port=0",
+                                  "--user-data-dir=%s" % other_profile])
         self.procs.append(other)
-        self.assertTrue(wait_until(lambda: fetch_idx.debug_port_is_open(self.port)),
-                        "the Chrome to attach to never opened its port")
-        self.assertIsNone(self.start())
-        fetch_idx.stop_chrome(None, self.profile)
-        self.assertIsNone(other.poll())
+        self.assertTrue(wait_until(lambda: fetch_idx.read_devtools_port(other_profile) is not None),
+                        "the other Chrome never opened its port")
+        other_port = fetch_idx.read_devtools_port(other_profile)
+        for port in (None, other_port):
+            with self.subTest(port=port):
+                if port is None:
+                    chrome = self.start()
+                    self.assertNotEqual(chrome.port, other_port)
+                    fetch_idx.stop_chrome(chrome.proc, self.profile)
+                else:
+                    with self.assertRaisesRegex(fetch_idx.ChromeStartError,
+                                                "debug port %d is in use by pid %d" % (port, other.pid)):
+                        self.start(port=port)
+                self.assertIsNone(other.poll())
+
+    def test_an_explicit_free_port_is_used_and_checked(self):
+        port = free_port_for_real_chrome()
+        chrome = self.start(port=port)
+        self.assertEqual(chrome.port, port)
+        fetch_idx.stop_chrome(chrome.proc, self.profile)
 
     def test_stop_escalates_to_sigkill_when_chrome_ignores_sigterm(self):
         os.environ["FAKE_CHROME_MODE"] = "ignore_term"
-        proc = self.start()
+        proc = self.start().proc
         fetch_idx.stop_chrome(proc, self.profile, timeout=1)
         self.assertEqual(proc.returncode, -signal.SIGKILL)
         self.assertEqual(self.singleton_files(), [])
 
     def test_stop_is_safe_when_chrome_is_already_gone(self):
-        proc = self.start()
+        proc = self.start().proc
         proc.kill()
         proc.wait()
         fetch_idx.stop_chrome(proc, self.profile)
@@ -511,19 +624,20 @@ class ChromeStartTest(unittest.TestCase):
 
     def test_main_stops_chrome_when_playwright_cannot_connect(self):
         # The fake answers /json/version without a webSocketDebuggerUrl, so connect_over_cdp fails.
-        r = subprocess.run(self.fetch_cmd("--port", str(self.port), "--chrome-path", str(self.chrome)),
+        r = subprocess.run(self.fetch_cmd("--chrome-path", str(self.chrome)),
                            capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertEqual(len(re.findall(r"\[ERROR\]", r.stderr)), 1, r.stderr)
-        self.assertIn("Could not connect to Chrome on debug port %d" % self.port, r.stderr)
+        port = int(re.search(r"debug port (\d+) open after", r.stderr).group(1))
+        self.assertIn("Could not connect to Chrome on debug port %d" % port, r.stderr)
         pid = int(re.search(r"open after [0-9.]+s \(pid (\d+)\)", r.stderr).group(1))
         self.assertFalse(pid_alive(pid))
         self.assertIn("Stopped the Chrome this run started (pid %d)" % pid, r.stderr)
         self.assertEqual(self.singleton_files(self.tmp / "data" / "chrome_profile"), [])
 
     def test_main_reports_a_missing_chrome_in_one_line(self):
-        r = subprocess.run(self.fetch_cmd("--port", str(self.port), "--chrome-path", str(self.tmp / "nope")),
+        r = subprocess.run(self.fetch_cmd("--chrome-path", str(self.tmp / "nope")),
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
@@ -591,7 +705,7 @@ class ChromeStartTest(unittest.TestCase):
         (self.tmp / "watchlist.csv").write_text("ticker\nUNTR\n")
         args = ["--data-dir", str(self.tmp / "data"), "--watchlist", str(self.tmp / "watchlist.csv"),
                 "--start-year", "2025", "--end-year", "2025", "--periods", "FY",
-                "--port", str(self.port), "--chrome-path", str(self.chrome)]
+                "--chrome-path", str(self.chrome)]
         code = ("import os, signal, sys, time\nsys.path.insert(0, %r)\nimport fetch_idx\n" % str(REPO / "model")
                 + textwrap.dedent(prelude) + self.STUB_PLAYWRIGHT
                 + "sys.argv = ['fetch_idx.py'] + %r\nfetch_idx.main()\n" % args)
@@ -633,7 +747,7 @@ class ChromeStartTest(unittest.TestCase):
         os.environ["FAKE_CHROME_MODE"] = "hang_ws"
         log = self.tmp / "main.log"
         with open(log, "w") as fh:
-            p = subprocess.Popen(self.fetch_cmd("--port", str(self.port), "--chrome-path", str(self.chrome)),
+            p = subprocess.Popen(self.fetch_cmd("--chrome-path", str(self.chrome)),
                                  stdout=subprocess.DEVNULL, stderr=fh)
         self.procs.append(p)
         marker = self.tmp / "data" / "chrome_profile" / "ws-requested"
@@ -652,6 +766,187 @@ class ChromeStartTest(unittest.TestCase):
         self.assertFalse(pid_alive(self.started_chrome_pid(text)))
         self.assertEqual(self.singleton_files(self.tmp / "data" / "chrome_profile"), [])
 
+    # --- only ever the browser this run started (a person's own browser may hold 9222) -----------
+
+    def run_guarded_main(self, *extra, data, stand_in=None, chrome_timeout="10"):
+        """fetch_idx.main() with the 9222 guard and the recording Playwright; the finished process.
+
+        `stand_in`, when given, becomes DEFAULT_DEBUG_PORT, the port the scraper used to take by
+        default, so a test can put another program there instead of touching 9222.
+        """
+        (self.tmp / "watchlist.csv").write_text("ticker\nUNTR\n")
+        self.guard_log, self.connect_log, self.ports_log = (
+            self.tmp / ("%s.%s" % (data.name, n)) for n in ("guard", "connect", "ports"))
+        args = ["--data-dir", str(data), "--watchlist", str(self.tmp / "watchlist.csv"),
+                "--start-year", "2025", "--end-year", "2025", "--periods", "FY",
+                "--chrome-path", str(self.chrome), "--chrome-start-timeout", chrome_timeout, *extra]
+        code = ("import os, signal, sys, time\nGUARD_LOG = %r\nCONNECT_LOG = %r\n"
+                % (str(self.guard_log), str(self.connect_log))
+                + GUARD_9222
+                + "sys.path.insert(0, %r)\nimport fetch_idx\n" % str(REPO / "model")
+                + ("fetch_idx.DEFAULT_DEBUG_PORT = %d\n" % stand_in if stand_in else "")
+                + RECORDING_PLAYWRIGHT
+                + "sys.argv = ['fetch_idx.py'] + %r\nfetch_idx.main()\n" % args)
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                              env=dict(os.environ, FAKE_CHROME_PORTS=str(self.ports_log)))
+
+    @staticmethod
+    def lines(path: Path):
+        return path.read_text().split() if path.exists() else []
+
+    def errors(self, log: str):
+        return re.findall(r"\[ERROR\] (.*)", log)
+
+    def assert_attached_only_to_its_own_browser(self, r, data, avoid=()):
+        """The run started its own (fake) browser, attached to that browser's port and nowhere
+        else, never touched 9222 or `avoid`, and stopped the browser it started."""
+        self.assertEqual(self.lines(self.guard_log), [], "port 9222 was contacted:\n" + r.stderr)
+        own = [int(p) for p in self.lines(self.ports_log)]
+        self.assertEqual(len(own), 1, "the run did not start exactly one browser of its own:\n" + r.stderr)
+        self.assertNotIn(own[0], (9222, *avoid))
+        self.assertEqual(self.lines(self.connect_log), ["http://127.0.0.1:%d" % own[0]], r.stderr)
+        self.assertEqual(r.returncode, 1, r.stderr)  # the recording Playwright refuses the connect
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("Could not connect to Chrome on debug port %d" % own[0], r.stderr)
+        pid = self.started_chrome_pid(r.stderr)
+        self.assertFalse(pid_alive(pid))
+        self.assertIn("Stopped the Chrome this run started (pid %d)" % pid, r.stderr)
+        self.assertEqual(self.singleton_files(data / "chrome_profile"), [])
+
+    def test_by_default_it_starts_its_own_browser_and_never_contacts_a_port_another_program_holds(self):
+        for mode in ("http404", "tcp", "http200"):
+            with self.subTest(other=mode):
+                other = OtherListener(mode)
+                self.addCleanup(other.close)
+                data = self.tmp / ("data-%s" % mode)
+                r = self.run_guarded_main(data=data, stand_in=other.port)
+                self.assertEqual(other.connections, 0, "the other program's port was contacted:\n" + r.stderr)
+                self.assert_attached_only_to_its_own_browser(r, data, avoid=(other.port,))
+
+    def test_by_default_it_never_contacts_port_9222(self):
+        data = self.tmp / "data"
+        r = self.run_guarded_main(data=data)
+        self.assert_attached_only_to_its_own_browser(r, data)
+
+    def test_an_explicit_port_another_program_holds_is_an_error_naming_it_never_an_attach(self):
+        for mode in ("http404", "tcp", "http200"):
+            with self.subTest(other=mode):
+                other = OtherListener(mode)
+                self.addCleanup(other.close)
+                r = self.run_guarded_main("--port", str(other.port), data=self.tmp / ("data-%s" % mode))
+                self.assertEqual(other.connections, 0, "the other program's port was contacted:\n" + r.stderr)
+                self.assertEqual(self.lines(self.connect_log), [], r.stderr)
+                self.assertEqual(self.lines(self.ports_log), [], "a browser was started:\n" + r.stderr)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                errors = self.errors(r.stderr)
+                self.assertEqual(len(errors), 1, r.stderr)
+                self.assertIn("debug port %d is in use" % other.port, errors[0])
+                self.assertIn("pid %d" % os.getpid(), errors[0])  # the holder: this test process
+
+    def test_an_explicit_free_port_is_where_its_own_browser_listens(self):
+        port = free_port_for_real_chrome()
+        data = self.tmp / "data"
+        r = self.run_guarded_main("--port", str(port), data=data)
+        self.assert_attached_only_to_its_own_browser(r, data)
+        self.assertEqual(self.lines(self.ports_log), [str(port)])
+
+    def test_a_devtools_port_file_left_from_an_earlier_browser_is_never_trusted(self):
+        other = OtherListener("http200")
+        self.addCleanup(other.close)
+        data = self.tmp / "data"
+        (data / "chrome_profile").mkdir(parents=True)
+        (data / "chrome_profile" / "DevToolsActivePort").write_text("%d\n/devtools/browser/left-over\n" % other.port)
+        os.environ["FAKE_CHROME_DELAY"] = "1.5"  # for a while the old file is the only one there
+        stand_in = free_port_for_real_chrome()
+        r = self.run_guarded_main(data=data, stand_in=stand_in)
+        self.assertEqual(other.connections, 0, "the port in the old file was contacted:\n" + r.stderr)
+        self.assert_attached_only_to_its_own_browser(r, data, avoid=(other.port, stand_in))
+
+    def test_a_port_file_written_for_a_browser_this_run_did_not_start_is_refused(self):
+        os.environ["FAKE_CHROME_MODE"] = "foreign_lock"
+        data = self.tmp / "data"
+        r = self.run_guarded_main(data=data, stand_in=free_port_for_real_chrome())
+        self.assertEqual(self.lines(self.connect_log), [], r.stderr)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        errors = self.errors(r.stderr)
+        self.assertEqual(len(errors), 1, r.stderr)
+        self.assertIn("not the browser this run started", errors[0])
+        self.assertIn("Stopped the Chrome this run started", r.stderr)
+        self.assertEqual(self.lines(self.guard_log), [])
+
+    def test_a_browser_that_never_writes_its_port_file_is_stopped_not_probed(self):
+        os.environ["FAKE_CHROME_MODE"] = "no_port_file"
+        data = self.tmp / "data"
+        started = time.monotonic()
+        r = self.run_guarded_main(data=data, stand_in=free_port_for_real_chrome(), chrome_timeout="2")
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(self.lines(self.connect_log), [], r.stderr)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        errors = self.errors(r.stderr)
+        self.assertEqual(len(errors), 1, r.stderr)
+        self.assertIn("did not open a debug port within 2s", errors[0])
+        self.assertIn("stopped it", errors[0])
+        self.assertEqual(self.singleton_files(data / "chrome_profile"), [])
+
+    # --- the port file, the port check and the holder, as functions --------------------------------
+
+    def test_the_port_file_gives_the_port_only_when_it_is_whole_and_plain(self):
+        self.profile.mkdir(parents=True)
+        f = self.profile / "DevToolsActivePort"
+        self.assertIsNone(fetch_idx.read_devtools_port(self.profile))  # no file yet
+        cases = [
+            ("51234\n/devtools/browser/0b1c\n", 51234),
+            ("51234\n/devtools/browser/0b1c", 51234),
+            ("51234\n", None),                      # half written: the second line is still missing
+            ("51234", None),
+            ("0\n/devtools/browser/x", None),
+            ("65536\n/devtools/browser/x", None),
+            ("-5\n/devtools/browser/x", None),
+            ("x1\n/devtools/browser/x", None),
+            (" 51234\n/devtools/browser/x", None),
+            ("51234\n/json/version", None),
+            ("", None),
+            ("51234\n/devtools/browser/" + "a" * 5000, None),  # far larger than Chrome writes
+        ]
+        for text, want in cases:
+            with self.subTest(text=text[:40]):
+                f.write_text(text)
+                self.assertEqual(fetch_idx.read_devtools_port(self.profile), want)
+        f.unlink()
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.write_text("51234\n/devtools/browser/x\n")
+        f.symlink_to(elsewhere)
+        self.assertIsNone(fetch_idx.read_devtools_port(self.profile), "a link is never followed")
+
+    def test_a_port_another_program_listens_on_is_not_free_and_its_holder_is_named(self):
+        other = OtherListener("tcp")
+        self.addCleanup(other.close)
+        self.assertFalse(fetch_idx.port_is_free(other.port))
+        holder = fetch_idx.port_holder(other.port)
+        self.assertIn("pid %d" % os.getpid(), holder)
+        free = free_port_for_real_chrome()
+        self.assertTrue(fetch_idx.port_is_free(free))
+        self.assertIsNone(fetch_idx.port_holder(free))
+
+    def test_a_fixed_port_taken_by_another_process_after_the_check_is_never_taken_as_its_own(self):
+        # Another program binds the port between the free-port check and the browser's own bind.
+        other = OtherListener("http200")
+        self.addCleanup(other.close)
+        started = mock.Mock(pid=dead_pid())
+        with self.assertRaisesRegex(fetch_idx.ChromeStartError, "held by pid %d" % os.getpid()):
+            fetch_idx._own_debug_port(self.profile, started, other.port)
+        self.assertEqual(other.connections, 0)
+        self.assertIsNone(fetch_idx._own_debug_port(self.profile, started, free_port_for_real_chrome()))
+
+    def test_a_fixed_port_without_lsof_is_refused_before_any_start(self):
+        with mock.patch.object(fetch_idx, "port_listeners", return_value=None):
+            with self.assertRaisesRegex(fetch_idx.ChromeStartError, "needs lsof"):
+                self.start(port=free_port_for_real_chrome())
+        self.assertEqual(self.procs, [])
+        self.assertFalse(self.profile.exists(), "nothing was started or created")
+
     def test_start_timeout_must_be_positive(self):
         for value in ("0", "-5", "nan", "inf", "-inf", "abc"):
             with self.subTest(value=value):
@@ -668,7 +963,7 @@ class ChromeStartTest(unittest.TestCase):
                 p = subprocess.Popen(
                     [sys.executable, str(REPO / "run.py"), "--skip-master", "--skip-parse",
                      "--data-dir", str(data), "--watchlist", str(self.tmp / "watchlist.csv"),
-                     "--chrome-path", str(self.chrome), "--port", str(self.port)],
+                     "--chrome-path", str(self.chrome)],
                     env=dict(os.environ, FAKE_CHROME_DELAY="30"), stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True)
                 self.procs.append(p)
@@ -713,8 +1008,12 @@ class ChromeStartTest(unittest.TestCase):
 
     # --- TERM while a real Playwright call is in flight (headless Google Chrome, local site) ------
 
-    def start_real_main(self, site, prelude: str = ""):
-        """fetch_idx.main() with headless Google Chrome against `site`; (process, log path)."""
+    def start_real_main(self, site, prelude: str = "", own_port: bool = False):
+        """fetch_idx.main() with headless Google Chrome against `site`; (process, log path).
+
+        With `own_port` no --port is passed. Any connection to 9222 is refused and written to
+        self.tmp / "guard.log" (GUARD_9222).
+        """
         if not os.path.exists(REAL_CHROME):
             self.skipTest("Google Chrome not installed")
         wrapper = self.tmp / "headless-chrome"
@@ -724,8 +1023,11 @@ class ChromeStartTest(unittest.TestCase):
         base = "http://127.0.0.1:%d" % site.port
         args = ["--data-dir", str(self.tmp / "data"), "--watchlist", str(self.tmp / "watchlist.csv"),
                 "--start-year", "2025", "--end-year", "2025", "--periods", "FY",
-                "--port", str(free_port_for_real_chrome()), "--chrome-path", str(wrapper)]
-        code = ("import os, signal, sys, threading, time\nsys.path.insert(0, %r)\nimport fetch_idx\n"
+                *([] if own_port else ["--port", str(free_port_for_real_chrome())]),
+                "--chrome-path", str(wrapper)]
+        code = ("import os, signal, sys, threading, time\nGUARD_LOG = %r\n" % str(self.tmp / "guard.log")
+                + GUARD_9222
+                + "sys.path.insert(0, %r)\nimport fetch_idx\n"
                 "fetch_idx.IDX_HOME = %r\nfetch_idx.IDX_URL_TEMPLATE = %r\n"
                 % (str(REPO / "model"), base + "/home", base + "/file/{year}/{period_folder}/{ticker}/instance.zip")
                 + textwrap.dedent(prelude)
@@ -772,6 +1074,31 @@ class ChromeStartTest(unittest.TestCase):
         site = SlowSite(block_home=False)  # the download fetch, page.evaluate(), is in flight
         self.addCleanup(site.close)
         self.assert_term_ends_it(*self.run_main_until_blocked(site, site.file_blocked))
+
+    def test_a_real_browser_it_started_is_found_through_its_port_file_and_the_run_finishes(self):
+        site = SlowSite(block_home=False)
+        site.release.set()  # nothing blocks: the download answers 404 at once
+        self.addCleanup(site.close)
+        stand_in = free_port_for_real_chrome()
+        p, log = self.start_real_main(site, own_port=True, prelude=(
+            "fetch_idx.DEFAULT_DEBUG_PORT = %d\n"
+            "fetch_idx.REQUEST_DELAY_SECONDS = 0\nfetch_idx.PERIOD_DELAY_SECONDS = 0\n" % stand_in))
+        try:
+            p.wait(timeout=150)
+        except subprocess.TimeoutExpired:
+            self.fail("still running:\n" + log.read_text())
+        text = log.read_text()
+        opened = re.search(r"debug port (\d+) open after [0-9.]+s \(pid (\d+)\)", text)
+        self.assertIsNotNone(opened, text)
+        port, chrome_pid = int(opened.group(1)), int(opened.group(2))
+        self.addCleanup(lambda: pid_alive(chrome_pid) and os.kill(chrome_pid, signal.SIGKILL))
+        self.assertEqual(p.returncode, 0, text)
+        self.assertNotIn(port, (stand_in, 9222))
+        self.assertIn("All periods from 2025 to 2025 processed", text)
+        self.assertGreaterEqual(site.home_requests, 1, "the page never reached the site")
+        self.assertEqual(self.lines(self.tmp / "guard.log"), [])
+        self.assertFalse(pid_alive(chrome_pid))
+        self.assertEqual(self.singleton_files(self.tmp / "data" / "chrome_profile"), [])
 
     def test_term_during_the_playwright_driver_start_exits_143_without_navigating(self):
         """A TERM while sync_playwright() starts its driver (nothing to cancel yet) must not let the

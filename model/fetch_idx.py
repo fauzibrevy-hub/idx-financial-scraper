@@ -6,8 +6,10 @@ import io
 import logging
 import math
 import os
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -15,6 +17,7 @@ import urllib.request
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from typing import List, NamedTuple, Optional, Tuple
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
@@ -50,7 +53,10 @@ CHROME_CANDIDATES = [
     os.environ.get("LOCALAPPDATA", "") + r"\Google\Chrome\Application\chrome.exe",
 ]
 
-DEFAULT_DEBUG_PORT = 9222
+# Chrome writes its DevTools port here, in the profile folder, once the port listens: the port on the
+# first line, the browser's websocket path on the second (a few dozen bytes).
+DEVTOOLS_PORT_FILE = "DevToolsActivePort"
+MAX_DEVTOOLS_PORT_FILE_BYTES = 512
 # A cold start of the real Chrome took 13 s on an idle Mac and more than 30 s on 2026-11-08 (first
 # start after a Chrome update, under heavy load, as a background LaunchAgent). Waiting longer costs
 # nothing when Chrome is fast; --chrome-start-timeout overrides it.
@@ -89,12 +95,114 @@ class ChromeStartError(RuntimeError):
     pass
 
 
+class StartedChrome(NamedTuple):
+    """The Chrome this run started and the DevTools port it listens on."""
+    proc: subprocess.Popen
+    port: int
+
+
 def debug_port_is_open(port: int) -> bool:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2):
             return True
     except Exception:
         return False
+
+
+def read_devtools_port(profile_dir: Path) -> Optional[int]:
+    """The port in <profile_dir>/DevToolsActivePort, or None while it is missing or half written.
+
+    Anything but what Chrome writes (a port 1-65535 on the first line, /devtools/browser/<id> on the
+    second, a small regular file) is None too, and a link is never followed. The websocket path is
+    a key to the browser for anyone on this machine: it is read only to check the format, never
+    logged.
+    """
+    path = profile_dir / DEVTOOLS_PORT_FILE
+    if path.is_symlink():  # O_NOFOLLOW below does the same where the platform has it
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, MAX_DEVTOOLS_PORT_FILE_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > MAX_DEVTOOLS_PORT_FILE_BYTES:
+        return None
+    lines = data.decode("ascii", errors="replace").split("\n")
+    if len(lines) < 2 or not lines[1].startswith("/devtools/browser/"):
+        return None
+    first = lines[0]
+    if not (first.isascii() and first.isdigit()):
+        return None
+    port = int(first)
+    return port if 1 <= port <= 65535 else None
+
+
+def remove_devtools_port_file(profile_dir: Path) -> None:
+    """Delete a DevToolsActivePort left by an earlier Chrome on this profile: its port is never trusted."""
+    path = profile_dir / DEVTOOLS_PORT_FILE
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise ChromeStartError(f"Cannot remove the old {DEVTOOLS_PORT_FILE} in {profile_dir}: {e}") from None
+    logger.info("Removed the %s an earlier Chrome left in the profile", DEVTOOLS_PORT_FILE)
+
+
+def port_is_free(port: int) -> bool:
+    """True when a browser could listen on 127.0.0.1:`port` now.
+
+    Binds the port the way Chrome does (SO_REUSEADDR, so a closed connection still in TIME_WAIT does
+    not count) and lets it go at once; whoever holds it is never contacted.
+    """
+    with socket.socket() as s:
+        if os.name != "nt":  # on Windows SO_REUSEADDR would let the bind share a port in use
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def port_listeners(port: int) -> Optional[List[Tuple[int, str]]]:
+    """(pid, program) of each process listening on TCP `port`, from lsof, without contacting the
+    port; [] when none listens; None when lsof is not there or does not answer."""
+    lsof = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else shutil.which("lsof")
+    if not lsof:
+        return None
+    try:
+        r = subprocess.run([lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 and r.stdout.strip():
+        return None
+    listeners, pid = [], None
+    for line in r.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("c") and pid is not None:
+            listeners.append((pid, line[1:]))
+            pid = None
+    return list(dict.fromkeys(listeners))
+
+
+def _describe(listeners) -> str:
+    return ", ".join(f"pid {pid} ({program})" for pid, program in listeners)
+
+
+def port_holder(port: int) -> Optional[str]:
+    """"pid N (program)" for each process listening on TCP `port`; None when there is none or lsof
+    cannot tell."""
+    return _describe(port_listeners(port) or []) or None
 
 
 def find_chrome(explicit_path):
@@ -241,8 +349,8 @@ def remove_stale_singleton(profile_dir: Path, chrome_path=None) -> bool:
         )
     if _pid_alive(pid) and _process_is_chrome(pid, chrome_path):
         raise ChromeStartError(
-            f"Chrome pid {pid} holds the profile lock in {profile_dir} and is still running, but "
-            "nothing answers on the debug port; quit that Chrome and run again."
+            f"Chrome pid {pid} holds the profile lock in {profile_dir} and is still running; this run "
+            "starts its own Chrome on that profile and never attaches to another. Quit that Chrome and run again."
         )
     if not _remove_singleton_if_unchanged(profile_dir, target):
         return False
@@ -278,17 +386,82 @@ def stop_chrome(proc, profile_dir: Path, timeout: float = CHROME_STOP_TIMEOUT_SE
         logger.warning("Chrome profile lock left in place: %s", e)
 
 
-def ensure_chrome_running(port: int, profile_dir: Path, chrome_path,
-                          timeout: float = CHROME_START_TIMEOUT_SECONDS):
-    """Attach to a Chrome on `port`, or start one; the started process, or None when attached.
+def _check_profile_owner(profile_dir: Path, proc) -> None:
+    """Raise ChromeStartError unless the profile's SingletonLock names `proc`, the Chrome this run started.
 
-    The caller stops a started Chrome with stop_chrome(). On any failure here the Chrome this call
-    started is stopped before ChromeStartError is raised, so no window and no lock is left behind.
+    The DevToolsActivePort was removed before the start and the profile had no live browser, so a
+    new one comes from the browser now holding the profile. On Windows, which has no SingletonLock,
+    the fresh file in this run's own profile is the proof.
     """
-    if debug_port_is_open(port):
-        logger.info("Chrome already listening on debug port %d, attaching", port)
-        return None
+    if sys.platform != "win32":
+        owner = singleton_lock_owner(profile_dir)
+        if owner != (socket.gethostname(), proc.pid):
+            if owner is None:
+                who = "a browser with no profile lock"
+            elif owner[1] is None:
+                who = f"an unreadable profile lock ({owner[0]!r})"
+            else:
+                who = f"pid {owner[1]} on {owner[0]}"
+            raise ChromeStartError(
+                f"The DevTools port in {profile_dir} belongs to {who}, not the browser this run started "
+                f"(pid {proc.pid}); not attaching to it. Quit any other browser using this profile and run again."
+            )
 
+
+def _own_debug_port(profile_dir: Path, proc, port: Optional[int]) -> Optional[int]:
+    """The DevTools port of the Chrome `proc` once it listens, None until then; ChromeStartError
+    when the port turns out to belong to another process.
+
+    With port 0 Chrome writes the port it got to DevToolsActivePort in the profile (it writes that
+    file only then). With a fixed `port` the process listening there must be `proc`, as lsof sees
+    it; the port is never contacted before that.
+    """
+    if port is None:
+        found = read_devtools_port(profile_dir)
+        if found is not None:
+            _check_profile_owner(profile_dir, proc)
+        return found
+    listeners = port_listeners(port)
+    if listeners is None:
+        raise ChromeStartError(f"lsof stopped answering, so the owner of debug port {port} cannot be checked; "
+                               "not attaching. Leave out --port.")
+    if not listeners:
+        return None
+    if any(pid != proc.pid for pid, _ in listeners):
+        raise ChromeStartError(
+            f"Debug port {port} is held by {_describe(listeners)}, not the browser this run started "
+            f"(pid {proc.pid}); not attaching to it."
+        )
+    _check_profile_owner(profile_dir, proc)
+    return port
+
+
+def ensure_chrome_running(profile_dir: Path, chrome_path, timeout: float = CHROME_START_TIMEOUT_SECONDS,
+                          port: Optional[int] = None) -> StartedChrome:
+    """Start this run's own Chrome on `profile_dir`; return it with the DevTools port it listens on.
+
+    It never attaches to a browser it did not start: a person's own browser can listen on the usual
+    port 9222. By default Chrome picks a free port (--remote-debugging-port=0), and the port comes
+    from the DevToolsActivePort file Chrome writes into `profile_dir`, accepted only once the
+    profile's lock names the process started here. `port` asks for that fixed port instead; when
+    another program holds it, ChromeStartError names the port and the holder, and nothing starts.
+    A fixed port is accepted only once lsof shows the started process listening on it.
+
+    The caller stops the Chrome with stop_chrome(). On any failure here the Chrome this call started
+    is stopped before ChromeStartError is raised, so no window and no lock is left behind.
+    """
+    if port is not None:
+        if not port_is_free(port):
+            raise ChromeStartError(
+                f"Chrome debug port {port} is in use by {port_holder(port) or 'another process'}; this run "
+                "never attaches to a browser it did not start. Leave out --port (Chrome then picks a free "
+                "port) or pass a free one."
+            )
+        if port_listeners(port) is None:
+            raise ChromeStartError(
+                f"--port {port} needs lsof to check that the port belongs to the Chrome this run starts, and "
+                "lsof is not available. Leave out --port (Chrome then picks a free port)."
+            )
     try:
         exe = find_chrome(chrome_path)
     except FileNotFoundError as e:
@@ -298,13 +471,14 @@ def ensure_chrome_running(port: int, profile_dir: Path, chrome_path,
     except OSError as e:
         raise ChromeStartError(f"Cannot create the Chrome profile folder {profile_dir}: {e}") from None
     remove_stale_singleton(profile_dir, chrome_path=exe)
+    remove_devtools_port_file(profile_dir)
 
     logger.info("Starting Chrome with profile %s", profile_dir)
     started = time.monotonic()
     proc = subprocess.Popen(
         [
             exe,
-            f"--remote-debugging-port={port}",
+            f"--remote-debugging-port={port or 0}",
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
@@ -317,19 +491,21 @@ def ensure_chrome_running(port: int, profile_dir: Path, chrome_path,
 
     try:
         while time.monotonic() - started < timeout:
-            if debug_port_is_open(port):
-                logger.info("Chrome debug port %d open after %.1fs (pid %d)",
-                            port, time.monotonic() - started, proc.pid)
-                return proc
+            found = _own_debug_port(profile_dir, proc, port)
+            if found is not None:
+                if debug_port_is_open(found):
+                    logger.info("Chrome debug port %d open after %.1fs (pid %d)",
+                                found, time.monotonic() - started, proc.pid)
+                    return StartedChrome(proc, found)
             code = proc.poll()
             if code is not None:
                 raise ChromeStartError(
                     f"Chrome (pid {proc.pid}) exited with code {code} after {time.monotonic() - started:.1f}s "
-                    f"before opening debug port {port}. Profile: {profile_dir}."
+                    f"before opening a debug port. Profile: {profile_dir}."
                 )
-            time.sleep(0.5)
+            time.sleep(0.2 if port is None else 0.5)  # lsof (a fixed port) costs more than a file read
         raise ChromeStartError(
-            f"Chrome (pid {proc.pid}) did not open debug port {port} within {timeout:g}s; stopped it. "
+            f"Chrome (pid {proc.pid}) did not open a debug port within {timeout:g}s; stopped it. "
             "The Mac may be busy (another render or build), asleep, or this is the first start after a "
             "Chrome update; run again, or raise --chrome-start-timeout."
         )
@@ -594,8 +770,10 @@ def parse_args() -> argparse.Namespace:
                         help="Optional subset of tickers, e.g. --tickers AALI ADRO")
     parser.add_argument("--periods", nargs="+", choices=PERIOD_TAGS, default=None,
                         help="Optional subset of periods, e.g. --periods Q1 FY")
-    parser.add_argument("--port", type=port_number, default=DEFAULT_DEBUG_PORT,
-                        help="Chrome remote debugging port (default: %(default)s)")
+    parser.add_argument("--port", type=port_number, default=None,
+                        help="Fixed remote-debugging port for the Chrome this run starts (default: a free "
+                             "port Chrome picks). A port another program holds is an error: the run never "
+                             "attaches to a browser it did not start.")
     parser.add_argument("--chrome-path", type=str, default=None,
                         help="Full path to chrome.exe if it is not in a standard location")
     parser.add_argument("--chrome-start-timeout", type=positive_seconds, default=CHROME_START_TIMEOUT_SECONDS,
@@ -648,8 +826,8 @@ def main() -> None:
     # stop the Chrome this run started: as SystemExit it runs the `finally` below.
     install_signal_handlers()
     try:
-        chrome = ensure_chrome_running(args.port, profile_dir, args.chrome_path,
-                                       timeout=args.chrome_start_timeout)
+        chrome = ensure_chrome_running(profile_dir, args.chrome_path, timeout=args.chrome_start_timeout,
+                                       port=args.port)
     except ChromeStartError as e:
         logger.error("%s", e)
         sys.exit(1)
@@ -658,13 +836,13 @@ def main() -> None:
         with sync_playwright() as pw:
             raise_if_stop_requested()  # a TERM during the driver start
             try:
-                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{args.port}")
+                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{chrome.port}")
                 context = browser.contexts[0] if browser.contexts else browser.new_context()
                 page = context.pages[0] if context.pages else context.new_page()
             except PlaywrightError as e:
                 raise_if_stop_requested()  # a connect that failed after a TERM is the TERM's exit
                 first_line = (str(e).strip().splitlines() or ["no detail"])[0]
-                logger.error("Could not connect to Chrome on debug port %d: %s", args.port, first_line)
+                logger.error("Could not connect to Chrome on debug port %d: %s", chrome.port, first_line)
                 sys.exit(1)
             raise_if_stop_requested()  # before the first navigation (page.goto waits up to 60 s)
 
@@ -708,7 +886,7 @@ def main() -> None:
         if stop_requested() is not None:
             logger.error("Stopping on signal %d", stop_requested())
         try:
-            stop_chrome(chrome, profile_dir)
+            stop_chrome(chrome.proc, profile_dir)
         except Exception as e:  # keep the run's own exit (143/129, 1, 0) instead of a traceback
             logger.error("Could not stop the Chrome this run started: %s", e)
             stop_failed = True

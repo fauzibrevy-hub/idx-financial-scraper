@@ -104,9 +104,9 @@ executable in this order: `--chrome-path`, the `IDX_CHROME_PATH` environment var
 install locations for the platform (`/Applications/Google Chrome.app`, `~/Applications/Google Chrome.app`, and
 `/Applications/Chromium.app` on macOS, `google-chrome`/`chromium` on `PATH` on Linux, Program Files on Windows). A path given explicitly
 must be an executable file; `~` is expanded, and on macOS a `.app` bundle is mapped to the executable inside
-it. A wrong explicit value stops the pipeline before any step runs, even if a Chrome is already listening on the
-debug port, so a stale `IDX_CHROME_PATH` is noticed. If nothing is set and nothing is found, the stage still
-attaches to a Chrome already listening on the debug port.
+it. A wrong explicit value stops the pipeline before any step runs, so a stale `IDX_CHROME_PATH` is noticed. If
+nothing is set and nothing is found, the download stage fails: it never attaches to a browser that is already
+running.
 
 The resolved path is passed to `model/fetch_idx.py --chrome-path`, so running `fetch_idx.py` on its own on
 macOS or Linux still needs `--chrome-path`.
@@ -116,6 +116,35 @@ macOS or Linux still needs `--chrome-path`.
 IDX_CHROME_PATH="/opt/chrome/Google Chrome" python run.py --skip-master
 python run.py --skip-master --chrome-path "/opt/chrome/Google Chrome"
 ```
+
+## Browser and debug port
+
+The report scraping stage starts a browser of its own, with its own profile in `<data-dir>/chrome_profile`, and
+never attaches to a browser it did not start. Your everyday browser may have remote debugging on (port 9222 is
+the usual one); the scraper never contacts it.
+
+- **Default:** the browser picks a free port (`--remote-debugging-port=0`) and writes it to `DevToolsActivePort`
+  in the scraper's profile. The scraper deletes an old copy of that file before the start, then uses the new port
+  only when the profile's lock (`SingletonLock`) names the process it started.
+- **`--port N`** (on `run.py` and `model/fetch_idx.py`) asks for a fixed port instead. When another program holds
+  that port, the stage stops with an error that names the port and the program (pid and name), and no browser is
+  started. A fixed port needs `lsof`, which confirms that the program listening there is the browser this run
+  started.
+- **Profile lock:** a `SingletonLock` left by a browser that is gone is removed before the start (logged); a live
+  browser on the profile is an error.
+- **Clean-up:** the browser the run started is stopped at the end: after success, an error, or a TERM/HUP.
+
+`model/backfill_cdp.py` is separate and unchanged: it drives a Chrome you started yourself with a debug port.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+No network is used. The tests that need a real browser look for Google Chrome, or the Chrome-family executable
+named by `IDX_TEST_CHROME` (for example the "Google Chrome for Testing" that Playwright downloads), and are
+skipped when there is none.
 
 ## Combining flags
 

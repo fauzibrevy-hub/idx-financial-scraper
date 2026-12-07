@@ -66,9 +66,9 @@ def resolve_chrome_path(explicit: Optional[str]) -> Optional[Path]:
     An explicit flag or environment value must point at an executable file; a
     wrong value is an error so a typo fails fast instead of falling back to a
     different browser. When neither is set, the first existing standard location
-    wins. None means "let fetch_idx.py decide": it attaches to a Chrome already
-    listening on the debug port without needing the path, and raises its own
-    error otherwise.
+    wins. None means "let fetch_idx.py decide": it looks in its own list of
+    standard locations and fails with its own error when there is no Chrome
+    (it never attaches to a browser it did not start).
     """
     env_value = os.environ.get(CHROME_PATH_ENV, "").strip()
     if explicit is not None and explicit.strip():
@@ -203,7 +203,8 @@ def parse_args() -> argparse.Namespace:
                         help=f"Chrome executable for the IDX download step "
                              f"(default: ${CHROME_PATH_ENV}, then the standard install locations)")
     parser.add_argument("--port", type=port_number, default=None,
-                        help="Chrome remote debugging port for the IDX download step (default: the step's own)")
+                        help="Fixed remote-debugging port for the Chrome the IDX download step starts "
+                             "(default: a free port Chrome picks; a port in use is an error)")
     parser.add_argument("--skip-master", action="store_true", help="Skip the master data step")
     parser.add_argument("--skip-fetch", action="store_true", help="Skip the IDX download step")
     parser.add_argument("--skip-parse", action="store_true", help="Skip the XBRL parsing step")
@@ -229,8 +230,8 @@ def main() -> int:
         chrome_args = ["--chrome-path", str(chrome_path)]
     elif not args.skip_fetch:
         logger.warning(
-            "Chrome not found in the standard locations; the download step will attach to a "
-            "running Chrome on the debug port or fail. Set %s or pass --chrome-path.",
+            "Chrome not found in the standard locations; the download step will fail unless it "
+            "finds one itself (it never attaches to a running browser). Set %s or pass --chrome-path.",
             CHROME_PATH_ENV,
         )
     if args.port is not None:
